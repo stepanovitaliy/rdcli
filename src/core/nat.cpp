@@ -113,7 +113,8 @@ std::optional<hbb::NatType> test_nat_type(const std::string& server,
         if (!write_all(s.get(), framed)) {
             return std::nullopt;
         }
-        auto msg = read_rendezvous_message(s.get());
+        std::string pending;
+        auto msg = read_rendezvous_message(s.get(), pending);
         s->close();
         if (!msg || !msg->has_test_nat_response()) {
             return std::nullopt;

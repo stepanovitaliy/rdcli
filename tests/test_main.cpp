@@ -11,6 +11,9 @@
 #include "core/codec.h"
 #include "core/crypt.h"
 #include "core/devices.h"
+#include "core/file_transfer.h"
+#include "core/screen.h"
+#include "core/rendezvous.h"
 #include "core/secure.h"
 #include "config/config.h"
 #include "net/socket.h"
@@ -203,6 +206,34 @@ void test_verify_signed_id() {
 
 void test_secure() {
     {
+        MemoryStream wire;
+        hbb::RendezvousMessage first, second;
+        first.mutable_online_response()->set_states("one");
+        second.mutable_online_response()->set_states("two");
+        CHECK(rdcli::core::write_rendezvous_message(&wire, first));
+        CHECK(rdcli::core::write_rendezvous_message(&wire, second));
+        std::string pending;
+        const auto a = rdcli::core::read_rendezvous_message(&wire, pending);
+        const auto b = rdcli::core::read_rendezvous_message(&wire, pending);
+        CHECK(a && a->online_response().states() == "one");
+        CHECK(b && b->online_response().states() == "two");
+    }
+    {
+        auto stream = std::make_unique<MemoryStream>();
+        auto* wire = stream.get();
+        rdcli::core::SecureConn sc(std::move(stream));
+        const std::string frame = "login";
+        const std::string banner = "SSH-2.0-test\r\n";
+        sc.write(reinterpret_cast<const uint8_t*>(frame.data()), frame.size());
+        wire->write(reinterpret_cast<const uint8_t*>(banner.data()), banner.size());
+        CHECK(sc.read_message() == frame);
+        sc.set_raw();
+        uint8_t data[64]{};
+        const auto count = sc.read(data, sizeof(data));
+        CHECK_EQ(count, static_cast<int64_t>(banner.size()));
+        CHECK_EQ(std::string(reinterpret_cast<char*>(data), banner.size()), banner);
+    }
+    {
         auto ms = std::make_unique<MemoryStream>();
         rdcli::core::SecureConn sc(std::move(ms));
         const std::string msg = "hello framed world";
@@ -391,6 +422,21 @@ void test_hostport() {
     CHECK(!rdcli::net::parse_port("-1", &p));
 }
 
+void test_same_remote_path() {
+    using rdcli::core::same_remote_path;
+    CHECK(same_remote_path("C:/QPacker", "C:/QPacker"));
+    CHECK(same_remote_path("C:\\QPacker\\", "c:/qpacker"));
+    CHECK(same_remote_path("C:/", "C:"));
+    CHECK(same_remote_path("/", "/"));
+    CHECK(same_remote_path("C:/Traceway/\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2",
+                           "C:\\Traceway\\\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2"));
+    // Regression: the login listing falls back to the home directory when the
+    // requested path doesn't exist; ls must not take it for the answer.
+    CHECK(!same_remote_path("C:\\Users\\Admin", "C:/QPacker"));
+    CHECK(!same_remote_path("C:/QPacker2", "C:/QPacker"));
+    CHECK(!same_remote_path("/", "C:/"));
+}
+
 void test_devices_local() {
     rdcli::config::Config cfg;
     cfg.set_peers_password("111111111", "pw");
@@ -412,6 +458,81 @@ void test_devices_local() {
     CHECK_EQ(tags[0], std::string("prod"));
 }
 
+void feed(rdcli::core::VtScreen* s, const std::string& data) {
+    s->Feed(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+}
+
+void feed(rdcli::core::ShellCapture* c, const std::string& data) {
+    c->Feed(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+}
+
+void test_vt_screen() {
+    rdcli::core::VtScreen s(3, 10);
+    feed(&s, "\x1b[2J\x1b[m\x1b[H\x1b]0;title\x07hello\rJ\r\n\xd0\xbf\xd1\x80\xd0\xb8");
+    CHECK_EQ(s.Row(0), std::string("Jello"));
+    CHECK_EQ(s.Row(1), std::string("\xd0\xbf\xd1\x80\xd0\xb8"));
+    // Absolute positioning and erase, as ConPTY repaints use them.
+    feed(&s, "\x1b[1;3HX\x1b[2;1H\x1b[K\x1b[3;2Hab\x1b[10X");
+    CHECK_EQ(s.Row(0), std::string("JeXlo"));
+    CHECK_EQ(s.Row(1), std::string());
+    CHECK_EQ(s.Row(2), std::string(" ab"));
+    CHECK_EQ(s.cursor_row(), static_cast<size_t>(2));
+    // A line feed on the bottom row scrolls the top row out.
+    feed(&s, "\r\nz");
+    auto out = s.TakeScrolled();
+    CHECK_EQ(out.size(), static_cast<size_t>(1));
+    CHECK_EQ(out[0], std::string("JeXlo"));
+    CHECK_EQ(s.Row(2), std::string("z"));
+    // Writing past the last column wraps onto the next row.
+    rdcli::core::VtScreen w(2, 4);
+    feed(&w, "abcdef");
+    CHECK_EQ(w.Row(0), std::string("abcd"));
+    CHECK_EQ(w.Row(1), std::string("ef"));
+}
+
+void test_shell_capture() {
+    const std::string init = "\x1b[2J\x1b[m\x1b[H\x1b]0;powershell.exe\x07\x1b[?25l";
+    const std::string prompt = "PS C:\\> echo __RDCLI_''ab_B; arp -a; echo __RDCLI_''ab_E_$?\r\n";
+
+    // ConPTY output: the begin marker is painted twice by a repaint, the end
+    // marker's status arrives in a later chunk.
+    rdcli::core::ShellCapture c(24, 120, "__RDCLI_ab_B", "__RDCLI_ab_E_");
+    feed(&c, init);
+    CHECK(!c.started());
+    feed(&c, prompt + "__RDCLI_ab_B\r\n");
+    CHECK(c.started());
+    feed(&c, "\x1b[2;1H__RDCLI_ab_B\r\n\r\nInterface: 10.0.0.1\r\n  10.0.0.2   dynamic\r\n");
+    CHECK(c.TakeLines().empty());
+    feed(&c, "__RDCLI_ab_E_Fal");
+    CHECK(!c.finished());
+    feed(&c, "se\r\nPS C:\\> ");
+    CHECK(c.finished());
+    CHECK_EQ(c.exit_code(), 1);
+    auto lines = c.TakeLines();
+    CHECK_EQ(lines.size(), static_cast<size_t>(3));
+    if (lines.size() == 3) {
+        CHECK_EQ(lines[0], std::string());
+        CHECK_EQ(lines[1], std::string("Interface: 10.0.0.1"));
+        CHECK_EQ(lines[2], std::string("  10.0.0.2   dynamic"));
+    }
+
+    // Output longer than the screen comes out as rows scroll off, in order.
+    rdcli::core::ShellCapture s(3, 40, "__RDCLI_ab_B", "__RDCLI_ab_E_");
+    std::string data = "$ echo __RDCLI_''ab_B; seq 5; echo __RDCLI_''ab_E_$?\r\n__RDCLI_ab_B\r\n";
+    for (int i = 1; i <= 5; i++) {
+        data += std::to_string(i) + "\r\n";
+    }
+    feed(&s, data);
+    auto early = s.TakeLines();
+    CHECK(!early.empty());
+    feed(&s, "__RDCLI_ab_E_0\r\n$ ");
+    CHECK(s.finished());
+    CHECK_EQ(s.exit_code(), 0);
+    auto rest = s.TakeLines();
+    early.insert(early.end(), rest.begin(), rest.end());
+    CHECK_EQ(early, (std::vector<std::string>{"1", "2", "3", "4", "5"}));
+}
+
 }  // namespace
 
 int main() {
@@ -427,7 +548,10 @@ int main() {
     test_config();
     test_shutdown_wakes_reader();
     test_hostport();
+    test_same_remote_path();
     test_devices_local();
+    test_vt_screen();
+    test_shell_capture();
 
     if (failures == 0) {
         std::printf("ALL TESTS PASSED\n");

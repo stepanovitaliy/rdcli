@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -76,7 +79,7 @@ bool is_compressed_name(const std::string& path) {
 uint64_t file_modified_unix(const fs::path& p) {
 #if defined(_WIN32)
     struct _stat64 st {};
-    if (::_stat64(p.string().c_str(), &st) != 0) {
+    if (::_wstat64(p.c_str(), &st) != 0) {
         return 0;
     }
     return static_cast<uint64_t>(st.st_mtime);
@@ -94,7 +97,7 @@ void set_file_mtime(const fs::path& p, uint64_t unix_sec) {
     struct _utimbuf t {};
     t.actime = static_cast<time_t>(unix_sec);
     t.modtime = static_cast<time_t>(unix_sec);
-    ::_utime(p.string().c_str(), &t);
+    ::_wutime(p.c_str(), &t);
 #else
     struct timeval tv[2];
     tv[0].tv_sec = static_cast<time_t>(unix_sec);
@@ -132,6 +135,9 @@ std::unique_ptr<FileTransfer> FileTransfer::Open(const DialOpts& opts, const std
     ft->conn_ = std::move(c);
     ft->overwrite_enabled_ = version_at_least(pi->version(), "1.1.10");
     ft->next_id_ = 1;
+    if (opts.timeout.count() > 0) {
+        ft->timeout_ = opts.timeout;
+    }
     return ft;
 }
 
@@ -157,6 +163,26 @@ bool FileTransfer::send_done(int32_t id, int32_t file_num) {
     return conn_->Send(msg);
 }
 
+bool same_remote_path(const std::string& a, const std::string& b) {
+    const auto key = [](const std::string& p) {
+        std::string out;
+        out.reserve(p.size());
+        for (char c : p) {
+            if (c == '\\') {
+                c = '/';
+            } else if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+            out.push_back(c);
+        }
+        while (out.size() > 1 && out.back() == '/') {
+            out.pop_back();
+        }
+        return out;
+    };
+    return key(a) == key(b);
+}
+
 std::optional<hbb::FileDirectory> FileTransfer::ReadDir(const std::string& path,
                                                         std::string* err) {
     hbb::FileAction a;
@@ -165,19 +191,59 @@ std::optional<hbb::FileDirectory> FileTransfer::ReadDir(const std::string& path,
         *err = "hbb: send read_dir";
         return std::nullopt;
     }
+    // ReadDir has no job id: the answer is a FileDirectory with id 0 — the
+    // same id as the listing the peer sends after login for
+    // LoginRequest.file_transfer.dir, which falls back to the home directory
+    // when that path isn't a directory. Only a listing that echoes our path
+    // answers the request. A peer that can't read the path may not answer at
+    // all (or drop the connection), so the wait is bounded.
+    net::Stream* sock = conn_->sc()->underlying();
+    struct ClearTimeout {
+        net::Stream* s;
+        ~ClearTimeout() { s->set_timeout(std::chrono::milliseconds(0)); }
+    } clear_timeout{sock};
+    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    // Path of a listing that wasn't ours: the login listing fell back to it,
+    // so `path` is not a directory the peer can see.
+    std::string other;
+    const auto fail = [&](const std::string& why) {
+        *err = other.empty() ? why : path + ": no such directory on peer";
+        return std::nullopt;
+    };
     while (true) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            return fail("hbb: read_dir " + path + ": timed out waiting for listing");
+        }
+        sock->set_timeout(left);
         auto msg = conn_->Recv();
         if (!msg) {
-            *err = "hbb: recv read_dir";
-            return std::nullopt;
+            // SO_RCVTIMEO may fire a tick before the deadline.
+            const bool timed_out =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(100) >= deadline;
+            return fail(timed_out ? "hbb: read_dir " + path + ": timed out waiting for listing"
+                                  : std::string("hbb: recv read_dir"));
         }
         if (!msg->has_file_response()) {
             continue;
         }
         const auto& fr = msg->file_response();
         switch (fr.union_case()) {
-        case hbb::FileResponse::kDir:
-            return fr.dir();
+        case hbb::FileResponse::kDir: {
+            const auto& d = fr.dir();
+            const bool ours = path.empty() || same_remote_path(d.path(), path);
+            if (std::getenv("RDC_DEBUG") != nullptr) {
+                std::fprintf(stderr, "hbb debug: read_dir: dir id=%d path=%s entries=%d%s\n",
+                             d.id(), d.path().c_str(), d.entries_size(),
+                             ours ? "" : " (not ours, skipped)");
+            }
+            if (ours) {
+                return d;
+            }
+            other = d.path();
+            break;
+        }
         case hbb::FileResponse::kError:
             *err = fr.error().error();
             return std::nullopt;
@@ -298,93 +364,44 @@ std::vector<FileTransfer::Job> FileTransfer::build_send_jobs(const std::string& 
         return {};
     }
 
-    std::vector<Job> jobs;
-    fs::recursive_directory_iterator it(lp, fs::directory_options::skip_permission_denied, ec);
-    fs::recursive_directory_iterator end;
-    for (; !ec && it != end; it.increment(ec)) {
-        if (!it->is_directory(ec)) {
-            continue;
-        }
-        const fs::path p = it->path();
-        const fs::path rel = fs::relative(p, lp, ec);
-        std::string remote = remote_dir;
-        if (!rel.empty() && rel.string() != ".") {
-            remote = (fs::path(remote_dir) / rel).string();
-        }
-
-        std::vector<fs::path> names;
-        fs::directory_iterator dit(p, ec);
-        fs::directory_iterator dend;
-        for (; !ec && dit != dend; dit.increment(ec)) {
-            if (!dit->is_directory(ec)) {
-                names.push_back(dit->path());
+    // Queue each directory once, including the root. Parents precede children
+    // both when creating the remote directories and when sending their files.
+    std::vector<Job> jobs{{lp.string(), remote_dir, {}}};
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const fs::path parent = jobs[i].local_path;
+        const fs::path remote = jobs[i].remote_path;
+        fs::directory_iterator it(parent, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            const auto& path = it->path();
+            const auto name = path.filename();
+            if (it->is_directory(ec)) {
+                if (!it->is_symlink(ec) && !ec) {
+                    jobs.push_back({path.string(), (remote / name).string(), {}});
+                }
+            } else if (!ec && name.string().front() != '.') {
+                hbb::FileEntry file;
+                file.set_name(name.string());
+                file.set_entry_type(hbb::File);
+                file.set_size(it->file_size(ec));
+                if (!ec) {
+                    file.set_modified_time(file_modified_unix(path));
+                    jobs[i].files.push_back(std::move(file));
+                }
+            }
+            if (ec) {
+                break;
             }
         }
-        std::sort(names.begin(), names.end());
-
-        std::vector<hbb::FileEntry> entries;
-        for (const auto& np : names) {
-            const std::string name = np.filename().string();
-            if (!name.empty() && name[0] == '.') {
-                continue;
-            }
-            hbb::FileEntry e;
-            e.set_name(name);
-            e.set_entry_type(hbb::File);
-            e.set_size(fs::file_size(np, ec));
-            e.set_modified_time(file_modified_unix(np));
-            entries.push_back(std::move(e));
+        if (ec) {
+            *err = "walk " + parent.string() + ": " + ec.message();
+            return {};
         }
-        Job j;
-        j.local_path = p.string();
-        j.remote_path = remote;
-        j.files = std::move(entries);
-        jobs.push_back(std::move(j));
-    }
-    if (ec) {
-        *err = "walk " + local_path;
-        return {};
+        auto& files = jobs[i].files;
+        std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+            return a.name() < b.name();
+        });
     }
     return jobs;
-}
-
-bool FileTransfer::ensure_remote_dirs(const std::string& remote_dir,
-                                      const std::vector<Job>& jobs, std::string* err) {
-    std::vector<std::string> seen;
-    std::vector<std::string> dirs;
-    for (const auto& j : jobs) {
-        std::string p = j.remote_path;
-        while (true) {
-            if (std::find(seen.begin(), seen.end(), p) == seen.end()) {
-                seen.push_back(p);
-                dirs.push_back(p);
-            }
-            if (p == remote_dir) {
-                break;
-            }
-            const std::string parent = fs::path(p).parent_path().string();
-            if (parent == p || parent.size() < remote_dir.size()) {
-                break;
-            }
-            p = parent;
-        }
-    }
-    std::sort(dirs.begin(), dirs.end(), [](const std::string& a, const std::string& b) {
-        const auto da = std::count(a.begin(), a.end(), '/');
-        const auto db = std::count(b.begin(), b.end(), '/');
-        if (da != db) {
-            return da < db;
-        }
-        return a < b;
-    });
-    for (const auto& d : dirs) {
-        std::string ce;
-        if (!CreateDir(d, &ce) && ce.find("exists") == std::string::npos) {
-            *err = "create remote dir " + d + ": " + ce;
-            return false;
-        }
-    }
-    return true;
 }
 
 bool FileTransfer::Send(const std::string& local_path, const std::string& remote_dir,
@@ -396,8 +413,12 @@ bool FileTransfer::Send(const std::string& local_path, const std::string& remote
     if (jobs.empty()) {
         return true;
     }
-    if (!ensure_remote_dirs(remote_dir, jobs, err)) {
-        return false;
+    for (const auto& job : jobs) {
+        std::string cause;
+        if (!CreateDir(job.remote_path, &cause) && cause.find("exists") == std::string::npos) {
+            *err = "create remote dir " + job.remote_path + ": " + cause;
+            return false;
+        }
     }
 
     int total_files = 0;
@@ -483,7 +504,7 @@ void overwrite_decision(const std::string& dst, const hbb::FileTransferDigest& d
                 modified == d.last_modified()) {
                 if (fs::is_regular_file(dst + ".download", ec) && !ec) {
                     const uint64_t sz = fs::file_size(dst + ".download", ec);
-                    if (!ec && sz > 0) {
+                    if (!ec && sz > 0 && sz <= d.file_size() && sz <= UINT32_MAX) {
                         *offset = static_cast<uint32_t>(sz);
                     }
                 }
@@ -494,7 +515,10 @@ void overwrite_decision(const std::string& dst, const hbb::FileTransferDigest& d
 
 void finalize_download(const std::string& dst, const hbb::FileEntry& entry, std::string* err) {
     std::error_code ec;
-    fs::remove(dst + ".digest", ec);
+    if (fs::file_size(dst + ".download", ec) != entry.size() || ec) {
+        *err = "incomplete download: " + dst;
+        return;
+    }
     fs::rename(dst + ".download", dst, ec);
     if (ec) {
         *err = "finalize " + dst;
@@ -503,6 +527,7 @@ void finalize_download(const std::string& dst, const hbb::FileEntry& entry, std:
     if (entry.modified_time() > 0) {
         set_file_mtime(dst, entry.modified_time());
     }
+    fs::remove(dst + ".digest", ec);
 }
 
 }  // namespace
@@ -618,7 +643,7 @@ bool FileTransfer::Receive(const std::string& remote_path, const std::string& lo
             break;
         case hbb::FileResponse::kDigest: {
             const auto& d = fr.digest();
-            if (d.id() != id || d.file_num() >= static_cast<int32_t>(files.size())) {
+            if (d.id() != id || d.file_num() < 0 || d.file_num() >= static_cast<int32_t>(files.size())) {
                 break;
             }
             bool skip = false;
@@ -647,16 +672,16 @@ bool FileTransfer::Receive(const std::string& remote_path, const std::string& lo
             if (b.id() != id) {
                 break;
             }
+            if (b.file_num() < 0 || b.file_num() >= static_cast<int32_t>(files.size())) {
+                *err = "file number out of range";
+                return false;
+            }
             if (b.file_num() != cur_num) {
                 if (!finish(cur_num)) {
                     return false;
                 }
                 close_cur();
                 cur_num = b.file_num();
-                if (cur_num < 0 || cur_num >= static_cast<int32_t>(files.size())) {
-                    *err = "file number out of range";
-                    return false;
-                }
                 started[cur_num] = true;
                 const std::string dst = dst_for(cur_num);
                 fs::create_directories(fs::path(dst).parent_path(), ec);
@@ -708,13 +733,17 @@ bool FileTransfer::Receive(const std::string& remote_path, const std::string& lo
             if (!finish(n)) {
                 return false;
             }
-            if (n >= count || (n == count - 1 && (started[n] || skipped[n]))) {
+            if (n >= count || (n >= 0 && n == count - 1 && (started[n] || skipped[n]))) {
                 for (int32_t i = 0; i < count; i++) {
                     if (!finish(i)) {
                         return false;
                     }
                 }
                 close_cur();
+                if (files_done != count) {
+                    *err = "incomplete download: missing files";
+                    return false;
+                }
                 report();
                 return true;
             }
@@ -784,7 +813,7 @@ bool FileTransfer::send_job(const Job& j, const ProgressFunc& progress, int* fil
         }
     }
     if (!j.files.empty()) {
-        if (!send_done(id, static_cast<int32_t>(j.files.size() - 1))) {
+        if (!send_done(id, static_cast<int32_t>(j.files.size()))) {
             *err = "hbb: send done";
             return false;
         }
@@ -839,7 +868,8 @@ bool FileTransfer::negotiate_upload(int32_t id, int file_idx, const hbb::FileEnt
                 break;
             }
             *offset = 0;
-            if (d.is_identical() && d.is_resume() && d.transferred_size() > 0) {
+            if (d.is_identical() && d.is_resume() && d.transferred_size() <= entry.size() &&
+                d.transferred_size() <= UINT32_MAX) {
                 *offset = static_cast<uint32_t>(d.transferred_size());
             }
             hbb::FileAction confirm;
@@ -874,15 +904,20 @@ int64_t FileTransfer::stream_file(int32_t id, int32_t file_num, const std::strin
     }
     std::string buf(kFileBlockSize, '\0');
     int64_t sent = 0;
+    const bool may_compress = !is_compressed_name(path);
     while (true) {
         f.read(buf.data(), kFileBlockSize);
+        if (f.bad() || (f.fail() && !f.eof())) {
+            *err = "read " + path;
+            return 0;
+        }
         const std::streamsize n = f.gcount();
         if (n == 0) {
             break;
         }
         std::string data(buf.data(), static_cast<size_t>(n));
         bool compressed = false;
-        if (!is_compressed_name(path)) {
+        if (may_compress) {
             if (auto enc = zstd_compress(data)) {
                 if (enc->size() < data.size()) {
                     data = std::move(*enc);
@@ -893,7 +928,7 @@ int64_t FileTransfer::stream_file(int32_t id, int32_t file_num, const std::strin
         hbb::FileTransferBlock b;
         b.set_id(id);
         b.set_file_num(file_num);
-        b.set_data(data);
+        b.set_data(std::move(data));
         b.set_compressed(compressed);
         if (!send_block(b)) {
             *err = "hbb: send block";
@@ -904,8 +939,12 @@ int64_t FileTransfer::stream_file(int32_t id, int32_t file_num, const std::strin
             break;
         }
     }
-    if (!send_done(id, file_num)) {
-        *err = "hbb: send file done";
+    // An empty block ends this file. Done releases the entire job on the peer.
+    hbb::FileTransferBlock end;
+    end.set_id(id);
+    end.set_file_num(file_num);
+    if (!send_block(end)) {
+        *err = "hbb: send end of file";
         return 0;
     }
     return sent;

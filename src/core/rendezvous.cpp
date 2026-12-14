@@ -40,8 +40,7 @@ bool write_rendezvous_message(net::Stream* s, const hbb::RendezvousMessage& msg)
     return write_all(s, framed);
 }
 
-std::optional<hbb::RendezvousMessage> read_rendezvous_message(net::Stream* s) {
-    std::string read_buf;
+std::optional<hbb::RendezvousMessage> read_rendezvous_message(net::Stream* s, std::string& read_buf) {
     uint8_t tmp[4096];
     while (true) {
         auto frame = decode_frame(read_buf);
@@ -101,8 +100,9 @@ std::optional<std::pair<std::string, std::chrono::milliseconds>> query_online_tc
     if (!write_all(s.get(), framed)) {
         return std::nullopt;
     }
+    std::string pending;
     while (true) {
-        auto msg = read_rendezvous_message(s.get());
+        auto msg = read_rendezvous_message(s.get(), pending);
         if (!msg) {
             return std::nullopt;
         }
@@ -117,7 +117,7 @@ std::optional<std::pair<std::string, std::chrono::milliseconds>> query_online_tc
 }  // namespace
 std::optional<OnlineResult> query_online(const std::string& server,
                                          const std::vector<std::string>& ids,
-                                         std::chrono::milliseconds timeout) {
+                                         std::chrono::milliseconds timeout, bool prefer_tcp) {
     OnlineResult result;
     for (const auto& id : ids) {
         result.online[id] = false;
@@ -158,28 +158,26 @@ std::optional<OnlineResult> query_online(const std::string& server,
         }
     };
 
-    if (auto udp = query_online_udp(host, port_num, data, timeout)) {
-        apply(udp->first);
-        result.latency = udp->second;
-        return result;
+    const auto udp = [&] { return query_online_udp(host, port_num, data, timeout); };
+    const auto tcp = [&] { return query_online_tcp(tcp_addr, framed, timeout); };
+    auto answer = prefer_tcp ? tcp() : udp();
+    if (!answer) {
+        answer = prefer_tcp ? udp() : tcp();
     }
-
-    if (auto tcp = query_online_tcp(tcp_addr, framed, timeout)) {
-        apply(tcp->first);
-        result.latency = tcp->second;
-        return result;
+    if (!answer) {
+        answer = query_online_tcp(addr, framed, timeout);
     }
-    if (auto tcp2 = query_online_tcp(normalize_server_addr(server), framed, timeout)) {
-        apply(tcp2->first);
-        result.latency = tcp2->second;
-        return result;
+    if (!answer) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    apply(answer->first);
+    result.latency = answer->second;
+    return result;
 }
 
 std::optional<bool> check_online(const std::string& server, const std::string& peer_id,
-                                 std::chrono::milliseconds timeout) {
-    auto res = query_online(server, {peer_id}, timeout);
+                                 std::chrono::milliseconds timeout, bool prefer_tcp) {
+    auto res = query_online(server, {peer_id}, timeout, prefer_tcp);
     if (!res) {
         return std::nullopt;
     }

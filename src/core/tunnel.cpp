@@ -15,7 +15,7 @@ namespace {
 // wakes up and the thread can be joined.
 template <typename From, typename To>
 void pump(From* from, To* to) {
-    uint8_t buf[8192];
+    uint8_t buf[64 * 1024];
     while (true) {
         const int64_t n = from->read(buf, sizeof(buf));
         if (n <= 0) {
@@ -73,12 +73,9 @@ void Tunnel::Pipe(net::Stream* local) {
         pump(local, conn_->sc());
         stop_both();
     });
-    std::thread b([&] {
-        pump(conn_->sc(), local);
-        stop_both();
-    });
+    pump(conn_->sc(), local);
+    stop_both();
     a.join();
-    b.join();
 }
 
 void Tunnel::Close() {

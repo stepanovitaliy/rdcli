@@ -25,9 +25,13 @@ std::unique_ptr<Stream> dial_tcp_opts(const std::string& addr,
 // A TCP listener on the loopback interface (tunnel -L).
 class Listener {
 public:
+    explicit Listener(uint16_t port) : port_(port) {}
     virtual ~Listener() = default;
+    uint16_t port() const { return port_; }
     // Blocks until a client connects; nullptr once the listener has failed.
     virtual std::unique_ptr<Stream> accept() = 0;
+private:
+    uint16_t port_;
 };
 
 // Binds and listens on 127.0.0.1:port. Returns nullptr on failure.

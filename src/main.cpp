@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -15,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <cwchar>
 
 #if !defined(_WIN32)
 #include <arpa/inet.h>
@@ -34,6 +36,7 @@
 #define NOMINMAX
 #endif
 #include <io.h>
+#include <fcntl.h>
 #include <windows.h>
 #undef RGB  // wingdi.h macro clashes with the protobuf message hbb::RGB
 #endif
@@ -45,6 +48,7 @@
 #include "core/devices.h"
 #include "core/file_transfer.h"
 #include "core/rendezvous.h"
+#include "core/screen.h"
 #include "core/terminal.h"
 #include "core/tunnel.h"
 #include "net/socket.h"
@@ -56,7 +60,14 @@ using rdcli::core::DialOpts;
 namespace {
 
 constexpr const char* kVersion = "0.1.0";
-constexpr int kOneShotMinWaitMs = 1000;
+// How long one-shot sh waits for the remote shell to start the command.
+constexpr int kOneShotStartMs = 60000;
+// One-shot sh opens a wide terminal, so table output is not wrapped at 80.
+// The height stays 24: with 200+ rows a Windows peer kept stalling mid-output.
+// The cost is ConPTY's own limit: rows that scroll past
+// between its repaints are never sent, so hundreds of fast lines lose some.
+constexpr uint32_t kOneShotCols = 250;
+constexpr uint32_t kOneShotRows = 24;
 
 struct Flags {
     std::string password;
@@ -68,7 +79,7 @@ struct Flags {
     bool yes = false;
     bool json = false;
     int timeout_sec = 10;
-    int idle_ms = 300;
+    int idle_ms = 0;
 };
 
 // Parses a Go-style duration ("300ms", "5s", "2m") or a bare seconds count.
@@ -396,7 +407,7 @@ int cmd_ping(const Flags& flags, const std::vector<std::string>& args) {
     resolve_ref(cfg, ref, &id, &pw);
     const auto start = std::chrono::steady_clock::now();
     const auto online = rdcli::core::check_online(get_server(flags, cfg), id,
-                                                  std::chrono::seconds(flags.timeout_sec));
+                                                  std::chrono::seconds(flags.timeout_sec), flags.relay);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)
                         .count();
@@ -891,61 +902,114 @@ void term_size(uint32_t* rows, uint32_t* cols) {
     *rows = 24;
 }
 
-int run_sh_oneshot(const DialOpts& opts, uint32_t rows, uint32_t cols,
-                   const std::string& command, int idle_ms) {
+// One-shot `sh` waits for the command to finish rather than for a pause in
+// the output: a Windows peer first sends only the ConPTY screen clear, and
+// PowerShell may need tens of seconds before it shows a prompt. The command
+// is wrapped in echo markers (see ShellCapture) and the end marker, not a
+// timer, ends the wait.
+int run_sh_oneshot(const DialOpts& opts, const std::string& command, int idle_ms) {
+    uint8_t nonce[4];
+    randombytes_buf(nonce, sizeof(nonce));
+    char hex[2 * sizeof(nonce) + 1];
+    sodium_bin2hex(hex, sizeof(hex), nonce, sizeof(nonce));
+    // '' splits each marker in the typed line (sh and PowerShell both glue the
+    // pieces back), so the echoed input never matches, only the echo output.
+    const std::string tag = std::string("__RDCLI_") + hex;
+    const std::string line = "echo __RDCLI_''" + std::string(hex) + "_B; " + command +
+                             "; echo __RDCLI_''" + std::string(hex) + "_E_$?\r";
+
     std::string err;
-    auto ts = rdcli::core::TerminalSession::Open(opts, rows, cols, &err);
+    auto ts = rdcli::core::TerminalSession::Open(opts, kOneShotRows, kOneShotCols, &err);
     if (!ts) {
         return runtime_error(err);
     }
-    if (ts->Write(reinterpret_cast<const uint8_t*>(command.c_str()), command.size()) < 0) {
+    if (ts->Write(reinterpret_cast<const uint8_t*>(line.c_str()), line.size()) < 0) {
         return 1;
     }
-    // Submit with a carriage return, not "\n": on a Windows ConPTY the Enter
-    // key is CR (0x0D), and PSReadLine treats a bare LF as a soft line-break
-    // (it drops to a ">>" continuation prompt and never runs the command).
-    // Unix PTYs in canonical mode map CR->NL via ICRNL, so CR submits there too.
-    if (ts->Write(reinterpret_cast<const uint8_t*>("\r"), 1) < 0) {
-        return 1;
-    }
-
-    std::atomic<bool> done{false};
-    std::atomic<bool> had_output{false};
-    std::atomic<long long> last_output{0};
-    std::string err_out;
+    bool done = false;
+    std::mutex mu;
+    std::condition_variable ready;
+    std::string pending;
     std::thread reader([&] {
         uint8_t buf[4096];
         while (true) {
             const int64_t n = ts->Read(buf, sizeof(buf));
-            if (n > 0) {
-                std::fwrite(buf, 1, static_cast<size_t>(n), stdout);
-                std::fflush(stdout);
-                had_output = true;
-                last_output = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::steady_clock::now().time_since_epoch())
-                                  .count();
-            }
             if (n <= 0) {
                 break;
             }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                pending.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+            }
+            ready.notify_one();
         }
-        done = true;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            done = true;
+        }
+        ready.notify_one();
     });
 
-    const auto start = std::chrono::steady_clock::now();
-    while (!done) {
-        if (had_output) {
-            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 std::chrono::steady_clock::now().time_since_epoch())
-                                 .count();
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now() - start)
-                                     .count();
-            if (now - last_output >= idle_ms && elapsed >= kOneShotMinWaitMs) {
-                break;
-            }
+    rdcli::core::ShellCapture cap(kOneShotRows, kOneShotCols, tag + "_B", tag + "_E_");
+    auto print_lines = [&] {
+        for (const auto& l : cap.TakeLines()) {
+            std::fwrite(l.data(), 1, l.size(), stdout);
+            std::fputc('\n', stdout);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::fflush(stdout);
+    };
+
+    int rc = 0;
+    const auto start = std::chrono::steady_clock::now();
+    auto last_output = start;
+    while (true) {
+        bool eof;
+        std::string chunk;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            const auto readable = [&] { return done || !pending.empty(); };
+            if (!cap.started()) {
+                ready.wait_until(lk, start + std::chrono::milliseconds(kOneShotStartMs), readable);
+            } else if (idle_ms > 0) {
+                ready.wait_until(lk, last_output + std::chrono::milliseconds(idle_ms), readable);
+            } else {
+                ready.wait(lk, readable);
+            }
+            eof = done;
+            chunk.swap(pending);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!chunk.empty()) {
+            cap.Feed(reinterpret_cast<const uint8_t*>(chunk.data()), chunk.size());
+            last_output = now;
+        }
+        print_lines();
+        if (cap.finished()) {
+            rc = cap.exit_code();
+            break;
+        }
+        if (eof) {
+            cap.Flush();
+            print_lines();
+            std::fprintf(stderr, "rdcli: sh: remote shell closed before the command finished\n");
+            rc = 1;
+            break;
+        }
+        if (!cap.started() && now - start >= std::chrono::milliseconds(kOneShotStartMs)) {
+            std::fprintf(stderr,
+                         "rdcli: sh: the remote shell did not run the command within %ds; "
+                         "its screen:\n%s",
+                         kOneShotStartMs / 1000, cap.ScreenText().c_str());
+            rc = 1;
+            break;
+        }
+        if (idle_ms > 0 && cap.started() && now - last_output >= std::chrono::milliseconds(idle_ms)) {
+            cap.Flush();
+            print_lines();
+            std::fprintf(stderr, "rdcli: sh: idle timeout before command completion\n");
+            rc = 1;
+            break;
+        }
     }
     // Close() notifies the peer (Misc{close_reason}) and then shuts the socket
     // down, which wakes the reader's recv with EOF — a prior separate
@@ -955,7 +1019,7 @@ int run_sh_oneshot(const DialOpts& opts, uint32_t rows, uint32_t cols,
     // `ts` (or its socket) by then.
     ts->Close();
     reader.join();
-    return 0;
+    return rc;
 }
 
 int run_sh_interactive(const DialOpts& opts, uint32_t rows, uint32_t cols) {
@@ -1030,7 +1094,7 @@ int cmd_sh(const Flags& flags, const std::vector<std::string>& args) {
         }
         command += r;
     }
-    return run_sh_oneshot(opts, rows, cols, command, flags.idle_ms > 0 ? flags.idle_ms : 300);
+    return run_sh_oneshot(opts, command, flags.idle_ms);
 }
 
 }  // namespace
@@ -1249,24 +1313,21 @@ public:
 };
 
 bool parse_forward_spec(const std::string& s, int* lport, std::string* host, int32_t* rport) {
-    std::vector<std::string> parts;
-    size_t start = 0;
-    while (start <= s.size()) {
-        const size_t c = s.find(':', start);
-        if (c == std::string::npos) {
-            parts.push_back(s.substr(start));
-            break;
-        }
-        parts.push_back(s.substr(start, c - start));
-        start = c + 1;
-    }
-    if (parts.size() != 3) {
+    const auto sep = s.find(':');
+    if (sep == std::string::npos) {
         return false;
     }
-    *lport = std::atoi(parts[0].c_str());
-    *rport = std::atoi(parts[2].c_str());
-    *host = parts[1];
-    return *lport >= 0 && *lport <= 65535 && *rport >= 1 && *rport <= 65535;
+    const std::string local = s.substr(0, sep);
+    std::string remote;
+    uint16_t local_port = 0, remote_port = 0;
+    if ((local != "0" && !rdcli::net::parse_port(local, &local_port)) ||
+        !rdcli::net::split_hostport(s.substr(sep + 1), host, &remote) || host->empty() ||
+        !rdcli::net::parse_port(remote, &remote_port)) {
+        return false;
+    }
+    *lport = local_port;
+    *rport = remote_port;
+    return true;
 }
 
 int cmd_tunnel(const Flags& flags, const std::vector<std::string>& args) {
@@ -1299,6 +1360,13 @@ int cmd_tunnel(const Flags& flags, const std::vector<std::string>& args) {
 
     auto opts = make_dial_opts(flags, cfg, id, pw, hbb::PORT_FORWARD);
     if (once) {
+#if defined(_WIN32)
+        // ProxyCommand carries binary SSH packets over both standard streams.
+        if (::_setmode(::_fileno(stdin), _O_BINARY) == -1 ||
+            ::_setmode(::_fileno(stdout), _O_BINARY) == -1) {
+            return runtime_error("tunnel: cannot switch standard streams to binary mode");
+        }
+#endif
         std::string err;
         auto t = rdcli::core::Tunnel::Open(opts, host, rport, &err);
         if (!t) {
@@ -1313,7 +1381,7 @@ int cmd_tunnel(const Flags& flags, const std::vector<std::string>& args) {
     if (!listener) {
         return runtime_error("tunnel: bind 127.0.0.1:" + std::to_string(lport));
     }
-    std::fprintf(stderr, "listening on 127.0.0.1:%d, forwarding to %s:%d\n", lport, host.c_str(),
+    std::fprintf(stderr, "listening on 127.0.0.1:%d, forwarding to %s:%d\n", listener->port(), host.c_str(),
                  rport);
 
     while (auto local = listener->accept()) {
@@ -1509,7 +1577,8 @@ void print_usage(std::FILE* out) {
                  "  tunnel [<ref>] -L ...   TCP tunnel (--once for pipe mode)\n"
                  "  import-gui              import peers from RustDesk\n\n"
                  "flags: --password/-p --server --key --token -c --relay --yes --json --timeout\n"
-                 "       --idle <dur>  one-shot sh idle timeout, e.g. 300ms or 5s\n");
+                 "       --idle <dur>  one-shot sh: stop after this long without output\n"
+                 "                     (default: wait until the command finishes), e.g. 30s\n");
 }
 
 }  // namespace
@@ -1574,9 +1643,7 @@ int run(int argc, char** argv) {
     return usage_error("unknown command: " + cmd);
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int rdcli_main(int argc, char** argv) {
     if (sodium_init() < 0) {
         std::fprintf(stderr, "sodium_init failed\n");
         return 1;
@@ -1596,4 +1663,45 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+
+#if defined(_WIN32)
+std::string utf16_to_utf8(const wchar_t* w) {
+    const int wlen = static_cast<int>(std::wcslen(w));
+    if (wlen == 0) {
+        return {};
+    }
+    const int n = ::WideCharToMultiByte(CP_UTF8, 0, w, wlen, nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(n > 0 ? n : 0), '\0');
+    if (n > 0) {
+        ::WideCharToMultiByte(CP_UTF8, 0, w, wlen, out.data(), n, nullptr, nullptr);
+    }
+    return out;
+}
+#endif
+
+}  // namespace
+
+#if defined(_WIN32)
+// A narrow main() gets its arguments in the ANSI code page (cp1251 for
+// "C:/Traceway/Архив"), but remote paths and sh commands go into protobuf
+// string fields and terminal input, which must be UTF-8. Take the arguments
+// from the UTF-16 command line instead; rdcli.manifest sets the process code
+// page to UTF-8 so local paths built from them reach the file APIs intact.
+int wmain(int argc, wchar_t** wargv) {
+    std::vector<std::string> args;
+    args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; i++) {
+        args.push_back(utf16_to_utf8(wargv[i]));
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& a : args) {
+        argv.push_back(a.data());
+    }
+    argv.push_back(nullptr);
+    return rdcli_main(argc, argv.data());
+}
+#else
+int main(int argc, char** argv) { return rdcli_main(argc, argv); }
+#endif
 

@@ -20,7 +20,7 @@ void SecureConn::set_key(const std::array<uint8_t, 32>& key) {
 void SecureConn::set_raw() {
     mode_ = StreamMode::Raw;
     encryptor_.reset();
-    read_buf_.clear();
+    // The final login frame and the first forwarded bytes can share one TCP read.
     dec_buf_.clear();
 }
 

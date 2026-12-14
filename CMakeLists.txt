@@ -71,6 +71,7 @@ set(CORE_SOURCES
   src/core/tunnel.cpp
   src/core/file_transfer.cpp
   src/core/terminal.cpp
+  src/core/screen.cpp
   src/core/devices.cpp
   src/config/config.cpp
   src/net/hostport.cpp
@@ -106,6 +107,11 @@ endif()
 
 add_executable(rdcli src/main.cpp)
 target_link_libraries(rdcli PRIVATE rdcli_core)
+if(WIN32)
+  # activeCodePage=UTF-8, so local paths from the UTF-8 argv (see wmain)
+  # work with the narrow file APIs.
+  target_sources(rdcli PRIVATE src/rdcli.manifest)
+endif()
 
 enable_testing()
 add_subdirectory(tests)

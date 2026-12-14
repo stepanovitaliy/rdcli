@@ -25,7 +25,11 @@ bool ensure_winsock() {
 
 class WinSocket : public Stream {
 public:
-    explicit WinSocket(SOCKET s) : s_(s) {}
+    explicit WinSocket(SOCKET s) : s_(s) {
+        const BOOL enabled = TRUE;
+        ::setsockopt(s_, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled),
+                     sizeof(enabled));
+    }
     ~WinSocket() override { close(); }
 
     WinSocket(const WinSocket&) = delete;
@@ -261,7 +265,7 @@ namespace {
 
 class WinListener : public Listener {
 public:
-    explicit WinListener(SOCKET s) : s_(s) {}
+    WinListener(SOCKET s, uint16_t port) : Listener(port), s_(s) {}
     ~WinListener() override { ::closesocket(s_); }
 
     std::unique_ptr<Stream> accept() override {
@@ -299,7 +303,12 @@ std::unique_ptr<Listener> listen_loopback(uint16_t port) {
         ::closesocket(s);
         return nullptr;
     }
-    return std::make_unique<WinListener>(s);
+    int len = sizeof(sa);
+    if (::getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len) != 0) {
+        ::closesocket(s);
+        return nullptr;
+    }
+    return std::make_unique<WinListener>(s, ntohs(sa.sin_port));
 }
 
 }  // namespace rdcli::net

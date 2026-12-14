@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -17,7 +18,10 @@ namespace {
 
 class PosixSocket : public Stream {
 public:
-    explicit PosixSocket(int fd) : fd_(fd) {}
+    explicit PosixSocket(int fd) : fd_(fd) {
+        const int enabled = 1;
+        ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
+    }
     ~PosixSocket() override { close(); }
 
     PosixSocket(const PosixSocket&) = delete;
@@ -259,7 +263,7 @@ namespace {
 
 class PosixListener : public Listener {
 public:
-    explicit PosixListener(int fd) : fd_(fd) {}
+    PosixListener(int fd, uint16_t port) : Listener(port), fd_(fd) {}
     ~PosixListener() override { ::close(fd_); }
 
     std::unique_ptr<Stream> accept() override {
@@ -296,7 +300,12 @@ std::unique_ptr<Listener> listen_loopback(uint16_t port) {
         ::close(fd);
         return nullptr;
     }
-    return std::make_unique<PosixListener>(fd);
+    socklen_t len = sizeof(sa);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&sa), &len) != 0) {
+        ::close(fd);
+        return nullptr;
+    }
+    return std::make_unique<PosixListener>(fd, ntohs(sa.sin_port));
 }
 
 }  // namespace rdcli::net

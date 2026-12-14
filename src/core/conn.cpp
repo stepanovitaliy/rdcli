@@ -311,7 +311,8 @@ std::unique_ptr<SecureConn> secure_tcp(std::unique_ptr<net::Stream> conn,
         *err = "hbb: invalid server public key";
         return nullptr;
     }
-    auto msg = read_rendezvous_message(conn.get());
+    auto sc = std::make_unique<SecureConn>(std::move(conn));
+    auto msg = read_rendezvous_secure(sc.get());
     if (!msg) {
         *err = "hbb: read key exchange";
         return nullptr;
@@ -329,11 +330,10 @@ std::unique_ptr<SecureConn> secure_tcp(std::unique_ptr<net::Stream> conn,
     hbb::RendezvousMessage resp;
     resp.mutable_key_exchange()->add_keys(as_string(sym.asym));
     resp.mutable_key_exchange()->add_keys(sym.sym_sealed);
-    if (!write_rendezvous_message(conn.get(), resp)) {
+    if (!write_rendezvous_secure(sc.get(), resp)) {
         *err = "hbb: send key exchange response";
         return nullptr;
     }
-    auto sc = std::make_unique<SecureConn>(std::move(conn));
     sc->set_key(sym.key);
     return sc;
 }
@@ -415,9 +415,10 @@ std::optional<PunchResult> punch(const DialOpts& opts, std::chrono::milliseconds
             continue;
         }
 
+        std::string pending;
         for (int j = 0; j < 5; j++) {
             std::optional<hbb::RendezvousMessage> msg =
-                sc ? read_rendezvous_secure(sc.get()) : read_rendezvous_message(raw);
+                sc ? read_rendezvous_secure(sc.get()) : read_rendezvous_message(raw, pending);
             if (!msg) {
                 last_err = "hbb: read punch response";
                 break;
@@ -540,8 +541,9 @@ std::optional<RelayTarget> request_relay_via_rendezvous(const DialOpts& opts,
         *err = "hbb: send relay request";
         return std::nullopt;
     }
+    std::string pending;
     for (int i = 0; i < 12; i++) {
-        auto msg = sc ? read_rendezvous_secure(sc.get()) : read_rendezvous_message(raw);
+        auto msg = sc ? read_rendezvous_secure(sc.get()) : read_rendezvous_message(raw, pending);
         if (!msg) {
             break;
         }
